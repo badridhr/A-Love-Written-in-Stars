@@ -1,4 +1,4 @@
-(() => {
+(async () => {
   'use strict';
 
   const DATA = window.PORTRAIT_DATA;
@@ -6,6 +6,18 @@
     console.error('Portrait data missing.');
     return;
   }
+
+  const SOURCE_IMAGE = 'source.png';
+  const sourceImage = new Image();
+  sourceImage.src = SOURCE_IMAGE + '?v=' + Date.now();
+  try {
+    await sourceImage.decode();
+  } catch (error) {
+    console.error('Unable to load ' + SOURCE_IMAGE, error);
+    return;
+  }
+  DATA.srcW = sourceImage.naturalWidth;
+  DATA.srcH = sourceImage.naturalHeight;
 
   // Region identifiers matching portrait-data.js
   const R_HAIR  = 1;
@@ -26,6 +38,73 @@
   const RAMP_LEN = RAMP.length;
   const FALL_GLYPHS = ['.', ':', ',', ';', '-', '~', '+', '*', '!', '?'];
   const LID_SKIN_RAMP = [4, 6, 7, 8, 9, 12, 13, 14, 15]; // smooth skin texture chars: ;-~=+*#%@0
+
+  DATA.faceCenter = [0.5, 0.44];
+  DATA.eyes = {
+    left: { cx: 0.438, cy: 0.333, rx: 0.028, ry: 0.035 },
+    right: { cx: 0.55, cy: 0.333, rx: 0.028, ry: 0.035 },
+  };
+
+  const sourceCanvas = document.createElement('canvas');
+  sourceCanvas.width = COLS;
+  sourceCanvas.height = ROWS;
+  const sourceCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sourceCtx) {
+    console.error('Unable to process ' + SOURCE_IMAGE);
+    return;
+  }
+  sourceCtx.drawImage(sourceImage, 0, 0, COLS, ROWS);
+  const sourcePixels = sourceCtx.getImageData(0, 0, COLS, ROWS).data;
+  const cells = [];
+
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      const offset = (row * COLS + col) * 4;
+      const r = sourcePixels[offset];
+      const g = sourcePixels[offset + 1];
+      const b = sourcePixels[offset + 2];
+      const alpha = sourcePixels[offset + 3];
+      if (alpha < 24) continue;
+
+      const x = (col + 0.5) / COLS;
+      const y = (row + 0.5) / ROWS;
+      const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+      const lum = Math.round(luminance * alpha / 255);
+      const idx = clamp(Math.round(lum / 255 * (RAMP_LEN - 1)), 0, RAMP_LEN - 1);
+      const leftEye = DATA.eyes.left;
+      const rightEye = DATA.eyes.right;
+      const leftEyeDist = Math.hypot((x - leftEye.cx) / leftEye.rx, (y - leftEye.cy) / leftEye.ry);
+      const rightEyeDist = Math.hypot((x - rightEye.cx) / rightEye.rx, (y - rightEye.cy) / rightEye.ry);
+      let region = R_BODY;
+      let eyeU = 0;
+      let eyeV = 0;
+
+      if (leftEyeDist <= 1) {
+        region = R_EYE_L;
+        eyeU = Math.round((x - leftEye.cx) / leftEye.rx * 100);
+        eyeV = Math.round((y - leftEye.cy) / leftEye.ry * 100);
+      } else if (rightEyeDist <= 1) {
+        region = R_EYE_R;
+        eyeU = Math.round((x - rightEye.cx) / rightEye.rx * 100);
+        eyeV = Math.round((y - rightEye.cy) / rightEye.ry * 100);
+      } else if (y < 0.66 && (y < 0.2 || Math.abs(x - 0.5) > 0.19)) {
+        region = R_HAIR;
+      } else if (Math.hypot((x - 0.5) / 0.19, (y - 0.43) / 0.28) < 1) {
+        region = R_FACE;
+      }
+
+      const hairZone = y < 0.22 ? 0 : x < 0.5 ? 1 : 2;
+      const hairEdge = alpha < 220 ? 1 : 0;
+      cells.push([
+        col, row, idx, lum, region,
+        region === R_HAIR ? Math.round((alpha / 255) * 100) : 0,
+        Math.round(y * 255), hairZone,
+        region === R_EYE_L || region === R_EYE_R ? eyeU : hairEdge,
+        region === R_EYE_L || region === R_EYE_R ? eyeV : 0,
+      ]);
+    }
+  }
+  DATA.cells = cells;
 
   const FACE_CX = DATA.faceCenter[0] * SRC_W;
   const FACE_CY = DATA.faceCenter[1] * SRC_H;
@@ -173,26 +252,33 @@
   const cellR = new Uint8Array(N);
   const cellG = new Uint8Array(N);
   const cellB = new Uint8Array(N);
-  if (window.PORTRAIT_COLORS) {
-    const bin = atob(window.PORTRAIT_COLORS);
-    for (let i = 0; i < N; i++) {
-      const o = i * 3;
-      cellR[i] = bin.charCodeAt(o);
-      cellG[i] = bin.charCodeAt(o + 1);
-      cellB[i] = bin.charCodeAt(o + 2);
-    }
-  } else {
-    for (let i = 0; i < N; i++) {
-      cellR[i] = cellG[i] = cellB[i] = baseLum[i];
-    }
+  for (let i = 0; i < N; i++) {
+    const offset = (rawCells[i][1] * COLS + rawCells[i][0]) * 4;
+    cellR[i] = sourcePixels[offset];
+    cellG[i] = sourcePixels[offset + 1];
+    cellB[i] = sourcePixels[offset + 2];
   }
+
+  // Average cheek/forehead color, used so a blink closes with skin
+  // instead of a bright copy of the iris and the white of the eye.
+  let skinR = 0, skinG = 0, skinB = 0, skinN = 0;
+  for (let i = 0; i < N; i++) {
+    if (regionArr[i] !== R_FACE) continue;
+    const y = 0.299 * cellR[i] + 0.587 * cellG[i] + 0.114 * cellB[i];
+    if (y < 105 || y > 205) continue;
+    skinR += cellR[i];
+    skinG += cellG[i];
+    skinB += cellB[i];
+    skinN++;
+  }
+  const SKIN = skinN
+    ? [skinR / skinN, skinG / skinN, skinB / skinN]
+    : [196, 150, 124];
+  const LASH = [32, 20, 18];
 
   // Paint each glyph with the photo hue, at the ASCII luminance so the
   // portrait stays as readable as the old silver version.
-  function colorBucket(i, lum) {
-    let r0 = cellR[i];
-    let g0 = cellG[i];
-    let b0 = cellB[i];
+  function colorFromRGB(r0, g0, b0, lum) {
     const y = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
     const chroma = Math.max(r0, g0, b0) - Math.min(r0, g0, b0);
     const t = (lum - 16) / 239;
@@ -234,6 +320,10 @@
       return n < 0 ? 0 : n > 7 ? 7 : n;
     };
     return (q(r) << 6) | (q(g) << 3) | q(b);
+  }
+
+  function colorBucket(i, lum) {
+    return colorFromRGB(cellR[i], cellG[i], cellB[i], lum);
   }
 
   function dustBucket(lum) {
@@ -459,18 +549,18 @@
             this.blinkTimer = 0;
           }
         } else if (this.blinkState === 'closing') {
-          const closeDur = 0.078;
+          const closeDur = 0.11;
           this.blinkTimer += dt;
           const p = clamp(this.blinkTimer / closeDur, 0, 1);
-          // Natural smooth ease-in acceleration of upper eyelid
-          this.blink = p * p * (2.2 - 1.2 * p);
+          // Upper lid accelerates down, the way a real blink does
+          this.blink = p * p * (3 - 2 * p);
           if (p >= 1) {
             this.blink = 1;
             this.blinkState = 'hold';
             this.blinkTimer = 0;
           }
         } else if (this.blinkState === 'hold') {
-          const holdDur = 0.036;
+          const holdDur = 0.05;
           this.blinkTimer += dt;
           this.blink = 1;
           if (this.blinkTimer >= holdDur) {
@@ -478,7 +568,7 @@
             this.blinkTimer = 0;
           }
         } else if (this.blinkState === 'opening') {
-          const openDur = 0.145;
+          const openDur = 0.18;
           this.blinkTimer += dt;
           const p = clamp(this.blinkTimer / openDur, 0, 1);
           // Smooth silky reopen ease-out
@@ -531,84 +621,33 @@
       this.shimmerPulse = 0.5 + 0.5 * Math.sin(elapsed * 2.15) * Math.cos(elapsed * 0.87 + 0.5);
     },
 
-    // Compute live ASCII luminance & glyph index for an eye cell purely via ASCII structure
-    evaluateEyeCell(i, origLum) {
+    // v is -1 at the top of the eye and +1 at the bottom.
+    // The upper lid travels down to a slightly curved closed line, then the
+    // lower lid rises to meet it. Open eyes stay the photo, untouched.
+    evaluateEyeCell(i) {
       const u = eyeU[i];
       const v = eyeV[i];
       const b = this.blink;
+      if (b < 0.02) return { mode: 'photo', lum: baseLum[i], shimmer: 0 };
 
-      // Curved almond eyelid sweep boundaries (gently curved downward crescent at closed)
-      const lidTop = -1.06 + b * 1.76; // sweeps smoothly top -> lower-middle crescent
-      const lidBot =  1.06 - b * 0.18; // subtle natural lower-lid rise
+      const meet = 0.04 + u * u * 0.22;
+      const upper = -1.2 + b * (meet + 1.2);
+      const dome = Math.cos(u * 1.15) * 10;
+      const lidLum = clamp(132 + dome - Math.max(0, -v) * 8, 108, 158);
 
-      // Smooth rounded eyelid dome shading: brighter at center-lower dome, softly shaded at corners & upper crease
-      const dome = Math.cos(u * 1.25) * 34 + Math.sin((v + 0.55) * 1.25) * 24;
-      const creaseShadow = smoothstep(-0.35, -1.0, v) * 36;
-      const microTex = (seedA[i] - 0.5) * 14;
-      const lidSkinLum = clamp(154 + dome - creaseShadow + microTex, 68, 212);
-
-      // 1) Covered by descending upper eyelid
-      if (v < lidTop - 0.19) {
-        return { lum: lidSkinLum, shimmer: 0, isLidSkin: true };
+      if (v < upper - 0.1) {
+        return { mode: 'lid', lum: lidLum, shimmer: 0 };
+      }
+      if (b > 0.08 && v < upper + 0.16) {
+        const edge = Math.abs(v - (upper - 0.02)) / 0.16;
+        return { mode: 'lash', lum: clamp(18 + edge * edge * 36, 12, 55), shimmer: 0 };
+      }
+      if (b > 0.82 && v > meet - (b - 0.82) * 1.15) {
+        return { mode: 'lid', lum: clamp(lidLum - 6, 100, 150), shimmer: 0 };
       }
 
-      // 2) Graceful dark eyelash crescent along the moving eyelid edge
-      if (b > 0.05 && v <= lidTop + 0.18) {
-        const edgeDist = Math.abs(v - lidTop) / 0.185;
-        // Crisp dark lash arc that preserves the natural almond eye curve when closed
-        const lashLum = 8 + edgeDist * edgeDist * 42;
-        return { lum: lashLum, shimmer: 0, isLidSkin: false };
-      }
-
-      // 3) Subtle lower lid rise during full blink
-      if (b > 0.18 && v > lidBot) {
-        return { lum: clamp(lidSkinLum * 0.90, 58, 185), shimmer: 0, isLidSkin: true };
-      }
-
-      // 4) Open eye region: original eye ASCII + smooth cursor-tracked iris/catchlight shift
-      let lum = origLum;
-      const gx = this.gazeX;
-      const gy = this.gazeY;
-
-      // Resting iris center in normalized almond coords
-      const restU = -0.05;
-      const restV = -0.04;
-      const irisRU = 0.42;
-      const irisRV = 0.66;
-
-      const dRest = Math.hypot((u - restU) / irisRU, (v - restV) / irisRV);
-      const dNew  = Math.hypot((u - (restU + gx)) / irisRU, (v - (restV + gy)) / irisRV);
-
-      const mRest = 1 - smoothstep(0.55, 1.15, dRest);
-      const mNew  = 1 - smoothstep(0.55, 1.15, dNew);
-
-      // Transfer iris darkness cleanly from resting position to live gaze position
-      // (At gx=0, gy=0 -> mRest === mNew, preserving the reference eye 100% identically!)
-      const deltaIris = mNew - mRest;
-      lum -= deltaIris * 128;
-
-      // Subtle sclera luminance balance where iris vacated
-      if (deltaIris < -0.08) {
-        lum = Math.max(lum, 138 + (-deltaIris) * 58);
-      }
-
-      // Delicate specular white catchlight moving softly with her iris
-      const catchU = restU + gx + 0.18;
-      const catchV = restV + gy - 0.22;
-      const dCatch = Math.hypot((u - catchU) / 0.25, (v - catchV) / 0.36);
-      const catchAmt = (1 - smoothstep(0.0, 1.0, dCatch)) * (1 - b);
-
-      // Delicate white shimmer along eye catchlight & inner eye highlight
-      const shimmerStrength = catchAmt * (0.72 + 0.28 * this.shimmerPulse);
-      lum += catchAmt * (64 + 28 * this.shimmerPulse);
-
-      // Soft upper-lid ambient shadow when eyelid is partially closing
-      if (b > 0.05) {
-        const shadowNearLid = 1 - smoothstep(0.18, 0.56, v - lidTop);
-        lum *= (1 - shadowNearLid * 0.35 * b);
-      }
-
-      return { lum: clamp(lum, 0, 255), shimmer: shimmerStrength, isLidSkin: false };
+      const shadow = b > 0.04 ? (1 - smoothstep(0.05, 0.45, v - upper)) * b * 0.28 : 0;
+      return { mode: 'photo', lum: clamp(baseLum[i] * (1 - shadow), 0, 255), shimmer: 0 };
     }
   };
 
@@ -770,47 +809,6 @@
       drawHeartShape(x, y, h.size * pulse * heartScale);
     }
 
-    const msg = smoothstep(4.0, 6.0, elapsed);
-    if (msg > 0.02) {
-      const phone = vw < vh && vw < 820;
-      const pulse = 0.96 + 0.04 * Math.sin(elapsed * 2.1);
-      const side = phone ? 20 : 36;
-      let size = Math.min(vw * (phone ? 0.1 : 0.052), phone ? 42 : 64) * pulse;
-      const title = 'For U Omryy';
-      const credit = 'I love you "Demir"';
-      ctx.globalAlpha = msg;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
-      while (size > 18 && ctx.measureText(title).width > vw - side * 2) {
-        size -= 1;
-        ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
-      }
-      let sub = Math.max(12, Math.min(size * 0.36, phone ? 16 : 22));
-      ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
-      while (sub > 11 && ctx.measureText(credit).width > vw - side * 2) {
-        sub -= 0.5;
-        ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
-      }
-      const safeBottom = readSafe('--safe-bottom');
-      const y = vh - safeBottom - sub - size * 0.72;
-      ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
-      const titleW = ctx.measureText(title).width;
-      ctx.lineWidth = Math.max(2, size * 0.08);
-      ctx.strokeStyle = 'rgba(0,0,0,0.55)';
-      ctx.strokeText(title, vw * 0.5, y);
-      ctx.fillStyle = '#ff4d6d';
-      ctx.fillText(title, vw * 0.5, y);
-      const heart = Math.min(size * 0.3, (vw - titleW) * 0.16);
-      if (heart > 6 && titleW + heart * 4 < vw - 8) {
-        ctx.fillStyle = '#ff8fab';
-        drawHeartShape(vw * 0.5 - titleW * 0.5 - heart * 1.15, y - size * 0.7, heart);
-        drawHeartShape(vw * 0.5 + titleW * 0.5 + heart * 1.15, y - size * 0.7, heart);
-      }
-      ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
-      ctx.fillStyle = 'rgba(255, 196, 210, 0.92)';
-      ctx.fillText(credit, vw * 0.5, y + size * 0.78);
-    }
     ctx.restore();
   }
 
@@ -873,6 +871,7 @@
       let lum = baseLum[i];
       let charIdx = baseIdx[i];
       let extraGlow = 0;
+      let tint = null;
 
       // ---- PHASE 1: PORTRAIT MATERIALIZATION ----
       let matAlpha = 1.0;
@@ -977,17 +976,18 @@
         px += faceBreathX;
         py += faceBreathY;
         if (elapsed >= tLock) {
-          const res = eyeSystem.evaluateEyeCell(i, lum);
+          const res = eyeSystem.evaluateEyeCell(i);
           lum = res.lum;
-          if (lum < 14) {
-            charIdx = 0;
-          } else if (res.isLidSkin) {
-            const lidStep = clamp(Math.floor(((lum - 48) / 172) * (LID_SKIN_RAMP.length - 1)), 0, LID_SKIN_RAMP.length - 1);
+          if (res.mode === 'lid') {
+            tint = SKIN;
+            const lidStep = clamp(Math.floor(((lum - 100) / 70) * (LID_SKIN_RAMP.length - 1)), 0, LID_SKIN_RAMP.length - 1);
             charIdx = LID_SKIN_RAMP[lidStep];
+          } else if (res.mode === 'lash') {
+            tint = LASH;
+            charIdx = clamp(Math.floor(Math.pow(lum / 255, 0.9) * (RAMP_LEN - 1)), 1, 4);
           } else {
-            charIdx = clamp(Math.floor(Math.pow(lum / 255, 0.92) * (RAMP_LEN - 1)), 1, RAMP_LEN - 1);
+            charIdx = baseIdx[i];
           }
-          extraGlow += res.shimmer * 0.78;
         }
 
       // ---- INDEPENDENT LAYER 3: SUBTLE LIVING FACE / HAND / BODY ----
@@ -1110,7 +1110,7 @@
       // Frustum cull (vital for crisp 60 FPS during close-up zoom!)
       if (sx < -24 || sx > vw + 24 || sy < -24 || sy > vh + 24) continue;
 
-      const bIdx = colorBucket(i, lum);
+      const bIdx = tint ? colorFromRGB(tint[0], tint[1], tint[2], lum) : colorBucket(i, lum);
       const pos = bucketCnt[bIdx]++;
       bucketChar[bIdx][pos] = charIdx;
       bucketX[bIdx][pos] = sx;
