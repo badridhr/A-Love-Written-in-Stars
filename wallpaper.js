@@ -266,6 +266,12 @@
   let vh = window.innerHeight;
   let dpr = Math.min(window.devicePixelRatio || 1, 2);
 
+  function readSafe(name) {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue(name);
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? n : 0;
+  }
+
   const camera = {
     scale: 1,
     offsetX: 0,
@@ -276,9 +282,10 @@
     zoomProgress: 0,
 
     resize() {
-      vw = window.innerWidth;
-      vh = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const vv = window.visualViewport;
+      vw = vv ? vv.width : window.innerWidth;
+      vh = vv ? vv.height : window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, vw < 760 ? 2 : 1.5);
 
       canvas.width = Math.round(vw * dpr);
       canvas.height = Math.round(vh * dpr);
@@ -288,10 +295,40 @@
       glowCanvas.width = Math.max(1, Math.round(vw * 0.28));
       glowCanvas.height = Math.max(1, Math.round(vh * 0.28));
 
-      // Fit the whole cutout on screen. The photo already sits on black.
-      this.baseScale = Math.min(vw / SRC_W, vh / SRC_H);
-      this.baseOffsetX = (vw - SRC_W * this.baseScale) * 0.5;
-      this.baseOffsetY = (vh - SRC_H * this.baseScale) * 0.5;
+      const phone = vw < vh && vw < 820;
+      this.phone = phone;
+      const safeTop = readSafe('--safe-top');
+      const safeBottom = readSafe('--safe-bottom');
+      this.safeTop = safeTop;
+      this.safeBottom = safeBottom;
+      this.captionH = phone
+        ? Math.max(84, Math.min(vh * 0.15, 124))
+        : Math.max(72, Math.min(vh * 0.16, 130));
+
+      if (!phone) {
+        this.baseScale = Math.min(vw / SRC_W, vh / SRC_H);
+        this.baseOffsetX = (vw - SRC_W * this.baseScale) * 0.5;
+        this.baseOffsetY = (vh - SRC_H * this.baseScale) * 0.5;
+        return;
+      }
+
+      // Portrait phones: crop the wide photo around her face so she fills
+      // the screen, and keep a band at the bottom for the title.
+      const availH = Math.max(120, vh - this.captionH - safeTop - safeBottom);
+      // Fill the phone above the title. Cap the crop so her shoulders stay visible.
+      const scale = Math.min(availH * 0.96 / SRC_H, vw / (SRC_W * 0.34));
+      this.baseScale = scale;
+      let ox = vw * 0.5 - FACE_CX * scale;
+      const minOx = Math.min(0, vw - SRC_W * scale);
+      ox = clamp(ox, minOx, 0);
+      const imgH = SRC_H * scale;
+      let oy = safeTop + Math.max(0, availH - imgH) * 0.28;
+      if (imgH > availH) {
+        oy = safeTop + availH * 0.38 - FACE_CY * scale;
+        oy = clamp(oy, availH + safeTop - imgH, safeTop);
+      }
+      this.baseOffsetX = ox;
+      this.baseOffsetY = oy;
     },
 
     update(elapsed) {
@@ -299,11 +336,7 @@
       const zp = smootherstep(REVEAL_END, ZOOM_END, elapsed);
       this.zoomProgress = zp;
 
-      // Target close-up framing: eyes, bindi, nose, smile, upper mehendi hand & flowing side hair
-      const desiredCloseHeight = 325; // portrait units spanning crown-hair to chin/upper-hand
-      const desiredCloseWidth  = 465; // portrait units spanning left waves to right waves
-      const closeScale = Math.min(vh / desiredCloseHeight, vw / desiredCloseWidth);
-      const targetScale = this.baseScale * FACE_ZOOM_FACTOR;
+      const targetScale = this.baseScale * (this.phone ? 1.08 : FACE_ZOOM_FACTOR);
 
       // Subtle living micro-breathing drift after zoom settles (never resets to black)
       const postZoom = smoothstep(ZOOM_END, ZOOM_END + 2.5, elapsed);
@@ -318,8 +351,8 @@
       const curScale = this.baseScale + (targetScale - this.baseScale) * zp;
       const finalScale = curScale * (1 + breathZoom);
 
-      const closeOffsetX = vw * 0.515 - focusX * finalScale;
-      const closeOffsetY = vh * 0.495 - focusY * finalScale;
+      const closeOffsetX = vw * (this.phone ? 0.5 : 0.515) - focusX * finalScale;
+      const closeOffsetY = (this.phone ? this.safeTop + (vh - this.captionH) * 0.4 : vh * 0.495) - focusY * finalScale;
 
       // Smoothly interpolate full-portrait anchor to face-centered close-up anchor
       const baseXScaled = vw - SRC_W * finalScale;
@@ -332,6 +365,9 @@
       this.scale = finalScale;
       this.offsetX = startOX + (closeOffsetX - startOX) * zp;
       this.offsetY = startOY + (closeOffsetY - startOY) * zp;
+      if (SRC_W * this.scale >= vw) {
+        this.offsetX = clamp(this.offsetX, vw - SRC_W * this.scale, 0);
+      }
       void baseXScaled;
       void baseYScaled;
     },
@@ -692,6 +728,9 @@
   // =========================================================================
   camera.resize();
   window.addEventListener('resize', () => camera.resize());
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => camera.resize());
+  }
 
   const LOVE_PINKS = ['#ff4d6d', '#ff7096', '#ff8fab', '#ff5c8a', '#e11d48'];
   const loveHearts = Array.from({ length: 26 }, (_, k) => ({
@@ -723,35 +762,54 @@
       const h = loveHearts[k];
       const travel = (h.y - elapsed * h.speed) % 1;
       const y = (travel < 0 ? travel + 1 : travel) * (vh + 40) - 20;
-      const x = h.x * vw + Math.sin(elapsed * 0.7 + h.phase) * h.sway;
+      const x = h.x * vw + Math.sin(elapsed * 0.7 + h.phase) * h.sway * (vw < 820 ? 0.45 : 1);
       const pulse = 0.86 + 0.14 * Math.sin(elapsed * 2.4 + h.phase);
+      const heartScale = vw < 820 ? 0.62 : 1;
       ctx.globalAlpha = fade * (0.45 + 0.4 * hash01(k * 2.2));
       ctx.fillStyle = LOVE_PINKS[h.tint];
-      drawHeartShape(x, y, h.size * pulse);
+      drawHeartShape(x, y, h.size * pulse * heartScale);
     }
 
     const msg = smoothstep(4.0, 6.0, elapsed);
     if (msg > 0.02) {
+      const phone = vw < vh && vw < 820;
       const pulse = 0.96 + 0.04 * Math.sin(elapsed * 2.1);
-      const size = Math.max(26, Math.min(vw * 0.052, vh * 0.075)) * pulse;
-      const y = vh - Math.max(58, size * 1.85);
+      const side = phone ? 20 : 36;
+      let size = Math.min(vw * (phone ? 0.1 : 0.052), phone ? 42 : 64) * pulse;
       const title = 'For U Omryy';
+      const credit = 'I love you "Demir"';
       ctx.globalAlpha = msg;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
+      while (size > 18 && ctx.measureText(title).width > vw - side * 2) {
+        size -= 1;
+        ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
+      }
+      let sub = Math.max(12, Math.min(size * 0.36, phone ? 16 : 22));
+      ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
+      while (sub > 11 && ctx.measureText(credit).width > vw - side * 2) {
+        sub -= 0.5;
+        ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
+      }
+      const safeBottom = readSafe('--safe-bottom');
+      const y = vh - safeBottom - sub - size * 0.72;
+      ctx.font = `600 ${size.toFixed(1)}px "Segoe Script", "Palatino Linotype", Georgia, serif`;
       const titleW = ctx.measureText(title).width;
-      ctx.lineWidth = Math.max(3, size * 0.08);
+      ctx.lineWidth = Math.max(2, size * 0.08);
       ctx.strokeStyle = 'rgba(0,0,0,0.55)';
       ctx.strokeText(title, vw * 0.5, y);
       ctx.fillStyle = '#ff4d6d';
       ctx.fillText(title, vw * 0.5, y);
-      ctx.fillStyle = '#ff8fab';
-      drawHeartShape(vw * 0.5 - titleW * 0.5 - size * 0.55, y - size * 0.72, size * 0.32);
-      drawHeartShape(vw * 0.5 + titleW * 0.5 + size * 0.55, y - size * 0.72, size * 0.32);
-      ctx.font = `500 ${Math.max(13, size * 0.34).toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
+      const heart = Math.min(size * 0.3, (vw - titleW) * 0.16);
+      if (heart > 6 && titleW + heart * 4 < vw - 8) {
+        ctx.fillStyle = '#ff8fab';
+        drawHeartShape(vw * 0.5 - titleW * 0.5 - heart * 1.15, y - size * 0.7, heart);
+        drawHeartShape(vw * 0.5 + titleW * 0.5 + heart * 1.15, y - size * 0.7, heart);
+      }
+      ctx.font = `500 ${sub.toFixed(1)}px "Segoe UI", "Trebuchet MS", sans-serif`;
       ctx.fillStyle = 'rgba(255, 196, 210, 0.92)';
-      ctx.fillText('I love you "Demir"', vw * 0.5, y + size * 0.95);
+      ctx.fillText(credit, vw * 0.5, y + size * 0.78);
     }
     ctx.restore();
   }
